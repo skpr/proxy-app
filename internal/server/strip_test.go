@@ -2,8 +2,12 @@ package server
 
 import (
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -65,5 +69,107 @@ func TestStripGeoDistanceUnitUnchanged(t *testing.T) {
 		if got := stripGeoDistanceUnit(input); got != input {
 			t.Fatalf("expected query to be unchanged\n got: %s\nwant: %s", got, input)
 		}
+	}
+}
+
+func newPostRequest(t *testing.T, method, body string) *http.Request {
+	t.Helper()
+
+	r, err := http.NewRequest(method, "http://example.com/index/_search", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("failed to create request: %v", err)
+	}
+
+	r.Header.Set("Content-Type", "application/json")
+	r.Header.Set("Content-Length", strconv.Itoa(len(body)))
+
+	return r
+}
+
+func readBody(t *testing.T, r *http.Request) string {
+	t.Helper()
+
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		t.Fatalf("failed to read body: %v", err)
+	}
+
+	if int64(len(body)) != r.ContentLength {
+		t.Fatalf("content length %d does not match body length %d", r.ContentLength, len(body))
+	}
+
+	return string(body)
+}
+
+func TestStripGeoDistanceUnitBody(t *testing.T) {
+	input := `{"from":0,"size":25,"sort":[{"_geo_distance":{"geolocation":{"lat":"-33.9521","lon":"150.8961"},"unit":"km","distance_type":"arc","mode":"min"}}],"query":{"bool":{"filter":[{"geo_distance":{"geolocation":{"lat":"-33.9521","lon":"150.8961"},"distance":"1000km"}}]}}}`
+	expected := `{"from":0,"size":25,"sort":[{"_geo_distance":{"geolocation":{"lat":"-33.9521","lon":"150.8961"},"distance_type":"arc","mode":"min"}}],"query":{"bool":{"filter":[{"geo_distance":{"geolocation":{"lat":"-33.9521","lon":"150.8961"},"distance":"1000km"}}]}}}`
+
+	r := newPostRequest(t, http.MethodPost, input)
+	stripGeoDistanceUnitBody(r)
+
+	var got, want any
+	if err := json.Unmarshal([]byte(readBody(t, r)), &got); err != nil {
+		t.Fatalf("failed to decode body: %v", err)
+	}
+
+	if err := json.Unmarshal([]byte(expected), &want); err != nil {
+		t.Fatalf("failed to decode expected: %v", err)
+	}
+
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("body mismatch\n got: %v\nwant: %v", got, want)
+	}
+
+	if r.Header.Get("Content-Length") != "" {
+		t.Fatalf("stale Content-Length header was not removed")
+	}
+
+	// GetBody must return the rewritten body for retries/redirects.
+	replay, err := r.GetBody()
+	if err != nil {
+		t.Fatalf("GetBody failed: %v", err)
+	}
+
+	replayed, _ := io.ReadAll(replay)
+	if int64(len(replayed)) != r.ContentLength {
+		t.Fatalf("GetBody returned %d bytes, want %d", len(replayed), r.ContentLength)
+	}
+}
+
+func TestStripGeoDistanceUnitBodyUnchanged(t *testing.T) {
+	ndjson := "{\"index\":\"a\"}\n{\"sort\":[{\"_geo_distance\":{\"unit\":\"km\"}}]}\n"
+
+	for _, tc := range []struct {
+		name   string
+		method string
+		body   string
+	}{
+		{"not json", http.MethodPost, "not-json"},
+		{"no geo distance", http.MethodPost, `{"query":{"term":{"unit":"km"}}}`},
+		{"no unit", http.MethodPost, `{"sort":[{"_geo_distance":{"loc":{"lat":1,"lon":2}}}]}`},
+		{"ndjson", http.MethodPost, ndjson},
+		{"put", http.MethodPut, `{"sort":[{"_geo_distance":{"unit":"km"}}]}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newPostRequest(t, tc.method, tc.body)
+			stripGeoDistanceUnitBody(r)
+
+			if got := readBody(t, r); got != tc.body {
+				t.Fatalf("expected body to be unchanged\n got: %s\nwant: %s", got, tc.body)
+			}
+		})
+	}
+}
+
+func TestStripGeoDistanceUnitBodyContentEncoded(t *testing.T) {
+	body := `{"sort":[{"_geo_distance":{"unit":"km"}}]}`
+
+	r := newPostRequest(t, http.MethodPost, body)
+	r.Header.Set("Content-Encoding", "gzip")
+	stripGeoDistanceUnitBody(r)
+
+	if got := readBody(t, r); got != body {
+		t.Fatalf("expected body to be unchanged\n got: %s\nwant: %s", got, body)
 	}
 }

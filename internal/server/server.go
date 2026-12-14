@@ -71,6 +71,8 @@ func Run(params RunParams, config config.File) error {
 
 			// TEMPORARY: Strip "unit" from "_geo_distance" in the "source" param to work around an Elasticsearch bug.
 			r.Out.URL.RawQuery = stripGeoDistanceUnit(r.Out.URL.RawQuery)
+			// TEMPORARY: Same as above, but for POST requests which carry the query in the body.
+			stripGeoDistanceUnitBody(r.Out)
 		},
 		ModifyResponse: func(r *http.Response) error {
 			for headerKey, headerValue := range config.ResponseHeaders {
